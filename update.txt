@@ -1,0 +1,219 @@
+
+-- Role pengguna
+create table roles (
+    id serial primary key,
+    name text unique not null,       -- owner, admin, helpdesk, teknisi, customer
+    description text
+);
+
+-- Profil pengguna
+create table user_profiles (
+    id uuid primary key default gen_random_uuid(),
+    auth_id uuid references auth.users(id) on delete cascade,
+    full_name text,
+    email text unique,
+    phone_number text,
+    address text,
+    avatar_url text,
+    role_id int references roles(id),
+    active boolean default true,
+    created_at timestamp default now(),
+    updated_at timestamp default now()
+);
+
+create table customers (
+    id uuid primary key default gen_random_uuid(),
+    full_name text not null,
+    phone text,
+    email text,
+    address text,
+    password text,
+    package_id uuid references packages(id),
+    created_by uuid references user_profiles(id),
+    active boolean default false,  -- aktif jika sudah bayar pemasangan
+    created_at timestamp default now()
+);
+
+
+-- 1. Buat function untuk generate password acak
+create or replace function generate_random_password(length int)
+returns text as $$
+declare
+    chars text := 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    result text := '';
+    i int := 0;
+begin
+    if length < 1 then
+        return null;
+    end if;
+    for i in 1..length loop
+        result := result || substr(chars, floor(random() * length(chars) + 1)::int, 1);
+    end loop;
+    return result;
+end;
+$$ language plpgsql;
+
+-- 2. Buat function trigger untuk insert pelanggan baru
+create or replace function insert_customer_and_radius()
+returns trigger as $$
+declare
+    pwd text;
+begin
+    -- generate password 8 karakter
+    pwd := generate_random_password(8);
+
+    -- insert ke radcheck
+    insert into radcheck (username, attribute, op, value)
+    values (NEW.phone, 'Cleartext-Password', ':=', pwd);
+
+    -- insert ke radusergroup sebagai inactive
+    insert into radusergroup (username, groupname, priority)
+    values (NEW.phone, 'inactive', 1);
+
+    -- simpan password sementara di field pelanggan (opsional)
+    NEW.password := pwd;
+
+    return NEW;
+end;
+$$ language plpgsql;
+
+create trigger after_insert_customer
+before insert on customers
+for each row
+execute function insert_customer_and_radius();
+
+
+
+aku ingin merubah ini semua,, karna sekarang aku punya 3 table yang harus berkaitan,
+1. Auth bawaan supabase
+2. user_profiles
+3. Customer
+
+awalnya logikanya adalah ketika ada customer baru yang mendaftar,
+maka mendaftar di user_profiles dan otomatis terisi di table customers 
+lalu table radcheck dan radusergroup akan terisi otomatis juga usernamenya (di ambil dari nomor hp)
+sambil membawa password acak pada table radcheck, dan membuat inactive pada table radusergroup
+
+tapi aku sekarang mau di ubah, logikanya
+ketika user mendaftar, maka data user akan masuk ke table auth (bawaan supabase), 
+dan setelah itu jika role user nya customer maka dia akan mengisi otomatis ke table customers
+emailnya full name, phone, address. setelah dari situ ia pun akan mengisi otomatis
+    -- insert ke radcheck
+    insert into radcheck (username, attribute, op, value)
+    values (NEW.phone, 'Cleartext-Password', ':=', pwd);
+
+    -- insert ke radusergroup sebagai inactive
+    insert into radusergroup (username, groupname, priority)
+    values (NEW.phone, 'inactive', 1);
+
+    -- simpan password sementara di field pelanggan (opsional)
+    NEW.password := pwd;
+
+(username untuk radcheck dan radusergroup gunakan email saja)
+
+jika jika role nya selain dari customer maka akan masuk ke user_profiles
+
+
+-- ok pertama
+-- hapus dulu 
+DROP TRIGGER IF EXISTS after_insert_customer ON customers;
+DROP FUNCTION IF EXISTS insert_customer_and_radius();
+
+-- selanjutnya Function trigger untuk otomatis insert user_profiles setelah insert ke auth.users otomatis customer
+
+create or replace function insert_user_profile_from_auth()
+returns trigger as $$
+declare
+    role_customer_id int;
+begin
+    -- ambil role_id untuk customer
+    select id into role_customer_id from roles where name = 'customer';
+
+    -- insert ke user_profiles
+    insert into user_profiles(
+        auth_id,
+        full_name,
+        email,
+        active,
+        role_id,
+        created_at
+    )
+    values (
+        NEW.id,
+        NEW.user_metadata->>'full_name', -- ambil dari metadata supabase
+        NEW.email,
+        true,
+        role_customer_id,  -- semua user baru adalah customer
+        now()
+    );
+
+    return NEW;
+end;
+$$ language plpgsql;
+
+-- trigger untuk auth.users
+drop trigger if exists trigger_user_profile_after_auth on auth.users;
+create trigger trigger_user_profile_after_auth
+after insert on auth.users
+for each row
+execute function insert_user_profile_from_auth();
+
+-- mengirim ke radcheck dan radusergroup
+
+create or replace function handle_new_customer_profile()
+returns trigger as $$
+declare
+    pwd text;
+    role_customer_id int;
+begin
+    -- ambil role_id untuk customer
+    select id into role_customer_id from roles where name = 'customer';
+
+    -- hanya untuk role customer
+    if (NEW.role_id = role_customer_id) then
+        -- generate password acak
+        pwd := generate_random_password(8);
+
+        -- insert ke customers
+        insert into customers(
+            id, full_name, email, phone, address, password, created_by, active, created_at
+        )
+        values (
+            gen_random_uuid(),
+            NEW.full_name,
+            NEW.email,
+            NEW.phone_number,
+            NEW.address,
+            pwd,
+            NEW.id,
+            false, -- inactive sampai pemasangan
+            now()
+        );
+
+        -- insert ke radcheck
+        insert into radcheck(username, attribute, op, value)
+        values (NEW.email, 'Cleartext-Password', ':=', pwd);
+
+        -- insert ke radusergroup
+        insert into radusergroup(username, groupname, priority)
+        values (NEW.email, 'inactive', 1);
+    end if;
+
+    return NEW;
+end;
+$$ language plpgsql;
+
+-- trigger untuk user_profiles
+drop trigger if exists trigger_handle_new_customer on user_profiles;
+create trigger trigger_handle_new_customer
+after insert on user_profiles
+for each row
+execute function handle_new_customer_profile();
+
+
+
+-- ok sekaranag
+-- Dengan setup ini:
+-- Register di Supabase → otomatis buat user_profiles
+-- Role = customer → otomatis buat customers + radcheck + radusergroup
+-- Role ≠ customer → hanya buat user_profiles
